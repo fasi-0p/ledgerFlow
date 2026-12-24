@@ -3,23 +3,47 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/fiston-user/payments/internal/platform/config"
+	"github.com/fiston-user/payments/internal/platform/httpx"
+	"github.com/fiston-user/payments/internal/platform/logging"
 	"github.com/fiston-user/payments/internal/platform/postgres"
 )
 
-func main(){
-	logger:=slog.New(slog.NewTextHandler(os.Stdout, nil))
+// version is stamped at build time: go build -ldflags "-X main.version=v1.2.3".
+var version = "dev"
 
-	dsn:=os.Getenv("WALLET_DATABASE_URL")
-	if dsn==""{
-		dsn="postgres://payments:payments@localhost:5432/wallet?sslmode=disable"
+func main() {
+	cfg, err := loadConfig(config.New(os.LookupEnv))
+	if err != nil {
+		// There's no logger yet: its settings are part of the configuration.
+		fmt.Fprintln(os.Stderr, "wallet:", err)
+		os.Exit(2)
 	}
-	pool, err := postgres.NewPool(context.Background(), dsn)
+
+	logger := logging.New(os.Stdout, logging.Options{
+		Service: "wallet",
+		Version: version,
+		Level:   cfg.LogLevel,
+		Format:  cfg.LogFormat,
+	})
+
+	// Code that logs through the slog package functions gets our logger too.
+	slog.SetDefault(logger)
+	logger.Info("starting", "env", cfg.Env, "log_level", cfg.LogLevel.String())
+
+	pool, err := postgres.NewPool(
+		context.Background(),
+		cfg.DatabaseURL,
+		int32(cfg.DBMaxConns),
+	)
 	if err != nil {
 		logger.Error("connect to postgres", "err", err)
 		os.Exit(1)
@@ -27,49 +51,67 @@ func main(){
 	logger.Info("connected to postgres", "max_conns", pool.Config().MaxConns)
 
 	mux := http.NewServeMux()
+
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		logger.Info("health check", "remote", r.RemoteAddr)
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"status":"ok"}` + "\n"))
+		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ok"})
 	})
+
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		w.Header().Set("Content-Type", "application/json")
+
 		if err := pool.Ping(ctx); err != nil {
-			logger.Warn("not ready: database unreachable", "err", err)
-			w.WriteHeader(http.StatusServiceUnavailable)
-			w.Write([]byte(`{"status":"unavailable"}` + "\n"))
+			logger.WarnContext(ctx, "not ready: database unreachable", "err", err)
+			httpx.WriteJSON(w, r, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
 			return
 		}
-		w.Write([]byte(`{"status":"ready"}` + "\n"))
+
+		httpx.WriteJSON(w, r, http.StatusOK, map[string]string{"status": "ready"})
 	})
 
-	srv := &http.Server{
-		Addr:              ":8081",
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}	
+	mux.HandleFunc("/", httpx.NotFound)
 
-	ctx, stop:= signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	srv := &http.Server{
+		Addr: cfg.HTTPAddr,
+		Handler: httpx.Chain(mux,
+			httpx.RequestID,
+			httpx.AccessLog(logger),
+			httpx.Recover(logger),
+		),
+		ReadHeaderTimeout: 5 * time.Second,
+		ErrorLog: slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
+	}
+
+	ctx, stop := signal.NotifyContext(
+		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
 	defer stop()
 
-	go func(){
+	go func() {
 		logger.Info("wallet service listening", "addr", srv.Addr)
-		if err:=srv.ListenAndServe(); err!=nil && !errors.Is(err, http.ErrServerClosed){
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error("server failed", "err", err)
 			os.Exit(1)
 		}
 	}()
+
 	<-ctx.Done()
 	logger.Info("shutting down gracefully")
-	shutdownCtx, cancel:=context.WithTimeout(context.Background(), 10*time.Second)
+
+	shutdownCtx, cancel := context.WithTimeout(
+		context.Background(),
+		cfg.ShutdownTimeout,
+	)
 	defer cancel()
 
-	if err:= srv.Shutdown(shutdownCtx); err!=nil{
+	if err := srv.Shutdown(shutdownCtx); err != nil {
 		logger.Error("shutdown failed", "err", err)
 	}
+
 	logger.Info("server stopped")
+
 	// Close the pool last: requests that were still finishing needed it.
 	pool.Close()
 	logger.Info("database pool closed")
