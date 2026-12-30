@@ -15,9 +15,9 @@ migrate-version:
 	@$(MIGRATE) version
 
 migrate-new:
-	@test -n "$(name)" || (echo "usage: make migrate-new name=add_something" && exit 1)
+	$(if $(strip $(name)),,$(error usage: make migrate-new name=add_something))
 	migrate create -ext sql -dir db/$(SERVICE)/migrations -seq $(name)
-
+	
 .PHONY: generate test
 
 # Regenerate the Go code for every service's SQL queries.
